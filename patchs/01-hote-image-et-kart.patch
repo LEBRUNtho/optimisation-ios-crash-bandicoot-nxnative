@@ -1,0 +1,88 @@
+Host: picture in the screen's shape (DM_PICTURE_RATIO), state of the player's kart for the CTR keys, chained steps in DM_CTL (tests).
+Hôte : image à la forme de l'écran (DM_PICTURE_RATIO), état du kart du joueur pour les touches de CTR, enchaînements dans DM_CTL (tests).
+
+diff --git a/dm/gfx/hle_vi.c b/dm/gfx/hle_vi.c
+index 20f960a..1f499da 100644
+--- a/dm/gfx/hle_vi.c
++++ b/dm/gfx/hle_vi.c
+@@ -23,7 +23,12 @@ HLE_FORCE("_ZN2nn2vi11OpenDisplayEPPNS0_7DisplayEPKc", "open the named Default d
+     return h_vi_OpenDisp(out);
+ }
+ HLE_FORCE("_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE", "create layer; the host returns a static object", Result, h_vi_CreateLayer, void **out, void *disp) {
+-    (void)disp; *out = &g_layer; return RES_OK;
++    (void)disp; *out = &g_layer;
++    // N. Sane Trilogy leaves the layer unsized and draws into 1280 x a height of the screen's shape (its patches.py picture_size; DM_PICTURE_RATIO, front_ios.m): the present
++    // shows the picture in that shape instead of the display's 16:9
++    const char *pr = getenv("DM_PICTURE_RATIO"); float r = pr ? strtof(pr, NULL) : 0;
++    if (r >= 1.3f && r < 1.77f) { void mtl_present_layer(uint32_t w, uint32_t h); mtl_present_layer(1280, 4 * (uint32_t)(320 / r + 0.5f)); }
++    return RES_OK;
+ }
+ // The overload with the layer's size (SDL3's Switch video driver, Absolum: 1920x1080 docked); the SDK's version calls through the vi service object the host never made (SIGSEGV at +0xe4).
+ // An NVN or Vulkan window's textures decide what is presented; an EGL window surface takes the layer's size (dm/gfx/gl/hle_gl.m: Digimon Story Cyber Sleuth sizes its layer
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index 4a4bd6a..53a05ea 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -340,6 +340,14 @@ static void *ctl_main(void *arg) {
+                     for (int i = 0; i <= n; i++) { dm_touch t = {0, x0 + (x1 - x0) * (float)i / (float)n, y0 + (y1 - y0) * (float)i / (float)n}; dm_touch_script(&t, 1); usleep((useconds_t)(s * 1e6f / (float)n)); }
+                     dm_touch_script(NULL, 0); continue;
+                 }
++                if (strchr(line, '>')) {   // "B+R~0.6>B+R+L~0.08>B+R~0.6": steps that follow each other with no release in between (a drift and its turbos)
++                    char *save = NULL; LOG("DM_CTL: chain %s", line);
++                    for (char *q = strtok_r(line, ">", &save); q; q = strtok_r(NULL, ">", &save)) {
++                        key_step c = {0, 0.15, 0}; char *w = strchr(q, '~'); if (w) { *w = 0; c.hold = atof(w + 1); }
++                        parse_keys(q, &c); script_set(c.btn, c.lx, c.ly, c.rx, c.ry); usleep((useconds_t)(c.hold * 1e6));
++                    }
++                    script_set(0, 0, 0, 0, 0); continue;
++                }
+                 key_step st = {0, 0.15, 0}; char *h = strchr(line, '~'); if (h) { *h = 0; st.hold = atof(h + 1); }
+                 if (line[0] == 'P' && line[1] >= '2' && line[1] <= '0' + DM_PLAYERS && line[2] == ' ') {   // P<n> <keys>: player n's controller, for games that need a second player (Orbitals)
+                     void dm_pad_script_player(int p); int p = line[1] - '1'; dm_pad_script_player(p);
+diff --git a/dm/host/kart_state.h b/dm/host/kart_state.h
+new file mode 100644
+index 0000000..ba8b8f5
+--- /dev/null
++++ b/dm/host/kart_state.h
+@@ -0,0 +1,5 @@
++#pragma once
++#include <stdint.h>
++// Crash Team Racing's player kart: update count (it stands still in pause and in menus), phase (1 before the start, 2 driving, 3 drifting), turbo gauge 0 to 1, the value the turbo works from, turbos asked for in this drift
++typedef struct { uint32_t updates, phase, turbos; float gauge, works_from; } dm_ctr_kart_t;
++int dm_ctr_kart(dm_ctr_kart_t *k);
+diff --git a/dm/host/loader.c b/dm/host/loader.c
+index d91b643..89baa75 100644
+--- a/dm/host/loader.c
++++ b/dm/host/loader.c
+@@ -679,6 +679,18 @@ static int g_fps_cut_active;
+ int dm_fps_cut_active(void) { return g_fps_cut_active; }
+ // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
+ // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
++#include "kart_state.h"
++// The player's kart as the CTR stub last wrote it (its patches.py player_kart, state +0x60 to +0x70), for the touch keys (DmGamepad.m); false for another game
++int dm_ctr_kart(dm_ctr_kart_t *k) {
++    if (!dm_fps_state || strcmp(DM_GAME_ID, "0100F9F00C696000")) return false;
++    k->updates = __atomic_load_n((uint32_t *)(dm_fps_state + 0x60), __ATOMIC_RELAXED); k->phase = __atomic_load_n((uint32_t *)(dm_fps_state + 0x64), __ATOMIC_RELAXED);
++    memcpy(&k->gauge, dm_fps_state + 0x68, 4); memcpy(&k->works_from, dm_fps_state + 0x6c, 4); k->turbos = __atomic_load_n((uint32_t *)(dm_fps_state + 0x70), __ATOMIC_RELAXED);
++    return true;
++}
++static void *ctr_trace(void *x) {   // DM_CTR_STATE=1: one line per 100 ms (tests)
++    (void)x; uint32_t was = 0;
++    for (;;) { usleep(100000); dm_ctr_kart_t k; if (dm_ctr_kart(&k) && k.updates != was) { LOG("[ctr] +%u phase %u gauge %.2f from %.2f turbos %u", k.updates - was, k.phase, k.gauge, k.works_from, k.turbos); was = k.updates; } }
++}
+ void dm_fps_state_apply(void) {
+     // Set the startup interval or runtime 60 fps cut mode after the launcher's settings are in place.
+     g_fps_cut_active = 0;
+@@ -721,6 +733,13 @@ void dm_fps_state_apply(void) {
+     const char *rs = getenv("DM_RENDER_SCALE"); float sc = 1.0f, hi = g_render_scale_max;
+     if (rs) { char *end; sc = strtof(rs, &end); if (end == rs || *end || !(sc >= 0.5f && sc <= hi)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.5 to %.1f; keeping the game's size", rs, hi); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
+     memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
++    // The screen's height / width for a stub that sizes the picture by it (N. Sane Trilogy and CTR, +0x48; 0 = 16:9): DM_PICTURE_RATIO is width / height, 1.3 to 1.77 (front_ios.m sets it)
++    if (!strcmp(DM_GAME_ID, "0100D1B006744000") || !strcmp(DM_GAME_ID, "0100F9F00C696000")) {
++        const char *pr = getenv("DM_PICTURE_RATIO"); float r = pr ? strtof(pr, NULL) : 0, hw = r >= 1.3f && r < 1.77f ? 1 / r : 0;
++        memcpy(dm_fps_state + 0x48, &hw, sizeof hw);
++        static bool traced; if (!traced && getenv("DM_CTR_STATE")) { traced = true; pthread_t th; pthread_create(&th, NULL, ctr_trace, NULL); }
++        LOG("%s: picture shape %s (DM_PICTURE_RATIO %s)", g_fps_mod, hw > 0 ? "of the screen" : "16:9", pr ? pr : "unset");
++    }
+     // The game's own dynamic resolution, for builds whose stubs read it (the DYNAMIC_RESOLUTION capability of a frame step stub: Ocarina of Time's level function): 1 lets it
+     // run, 0 (the default) holds full resolution. Builds without such a stub ignore the field
+     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");

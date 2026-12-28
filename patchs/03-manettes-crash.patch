@@ -1,0 +1,607 @@
+Touch controllers for N. Sane Trilogy and CTR, with their menu row.
+Manettes tactiles de N. Sane Trilogy et de CTR, avec leur ligne de menu.
+
+diff --git a/dm/ios/Sources/DmGameMenu.h b/dm/ios/Sources/DmGameMenu.h
+index 66ee235..96b9dec 100644
+--- a/dm/ios/Sources/DmGameMenu.h
++++ b/dm/ios/Sources/DmGameMenu.h
+@@ -21,6 +21,10 @@ int dm_pad_scale(void);   // 80, 100 or 120 (percent)
+ void dm_pad_scale_set(int pct);
+ int dm_pad_opacity(void);   // 25, 50, 75 or 100 (percent)
+ void dm_pad_opacity_set(int pct);
++bool dm_pad_crash(void);   // the running game is Crash Bandicoot N. Sane Trilogy or Crash Team Racing Nitro-Fueled (their own keys)
++bool dm_pad_has_long_jump(void);   // N. Sane Trilogy: the slide jump key can be shown
++bool dm_pad_long_jump(void);   // its slide jump key is shown
++void dm_pad_long_jump_set(bool on);
+ bool dm_pad_custom_changed(void);   // any touch customization differs from default
+ void dm_pad_custom_reset(void);   // restores all touch customizations to defaults
+ void dm_gamepad_touch_feedback(bool on);   // DM_TOUCH_HAPTICS
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 4475b45..94cd5b6 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -26,6 +26,7 @@
+ #include "front.h"
+ #include <game_profile.h>
+ #include "haptics_apple.h"
++#include "kart_state.h"
+ #include "motion_apple.h"
+ #include "motion_fusion.h"
+ #include "pad_apple.h"
+@@ -38,7 +39,7 @@
+ #import "DmGameMenu.h"
+ 
+ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
+-enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_OUTSIDE };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8); C_OUTSIDE: none, it landed beside the picture and goes to the game once it slides in
++enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME, C_OUTSIDE, C_LONG };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8); C_OUTSIDE: none, it landed beside the picture and goes to the game once it slides in
+ 
+ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t g_touch_btn, g_shake_btn, g_kbd_btn;
+@@ -221,6 +222,46 @@ static void phone_motion_start(UIView *body) {
+ enum { P_LSTICK = 0, P_DPAD, P_RSTICK, P_L3R3, P_N };        // toggleable touch controls (all on by default)
+ int dm_opmode(void);   // hle_oe.c: 0 = handheld
+ 
++// ---- Crash Bandicoot N. Sane Trilogy ----
++// The three games share one layout. Under the right thumb, along the arc it sweeps: spin (Y), jump (B, the largest) and slide (A), each key carrying its action and its Switch letter; above them
++// the counters (X), the bazooka (ZL) and the run (ZR). Rules a pad's separate fingers do not need:
++//   - rolling from jump to spin keeps B held (K_CR_HOLD at most): a jump let go early rises 115 units instead of 180; rolling back presses B again (the double jump)
++//   - spin held repeats, for the death tornado and rapid fire
++//   - ZL and ZR stay down after a tap, until the next one: aiming takes the left thumb on the stick and the right one on A. A jump or pause lets ZL go
++//   - an optional key (off at first) does the slide jump: A, then B while it is held
++// The left stick is centred where the thumb lands. L, minus and the stick clicks do nothing here; R (target times in the hub) takes minus's place.
++static BOOL ctr(void) { return !strcmp(DM_GAME_ID, "0100F9F00C696000"); }
++static BOOL crash(void) { return !strcmp(DM_GAME_ID, "0100D1B006744000") || ctr(); }   // the shared layout: Crash Team Racing Nitro-Fueled uses it with its own keys, below
++static BOOL crashFrench(void) { const char *l = getenv("DM_LANG"); return l && !strncmp(l, "fr", 2); }
++static BOOL crashHides(int b) { return b == B_L || b == B_MINUS || b == B_LS || b == B_RS; }
++static NSString *const k_long_key = @"DmPadLongJump";   // NSUserDefaults: YES shows the slide jump key
++static const NSTimeInterval K_CR_HOLD = 0.6, K_CR_REPRESS = 0.05, K_CR_TURBO_AFTER = 0.35, K_CR_TURBO = 0.066, K_CR_TAP = 0.3, K_CR_SLIDE = 0.12;
++typedef struct { CGFloat x, y, r; } CrashSpot;   // in u: centre from the right edge and from the bottom, radius
++static const CrashSpot k_cr[B_N] = {[B_Y] = {172, 56, 32}, [B_B] = {98, 84, 39}, [B_A] = {54, 160, 32}, [B_X] = {128, 164, 20}, [B_ZR] = {46, 230, 25}, [B_ZL] = {110, 230, 25}}, k_cr_long = {194, 128, 27};
++// ---- Crash Team Racing Nitro-Fueled ----
++// The left thumb steers, the right one drives. Its rest is the drift key (R, the largest); item (A) above, brake (Y) and gas (B) beside, then the gauge (X), the camera (ZL) and the
++// rear view (ZR). The game writes the player's kart to the state page (dm_ctr_kart: its patches.py player_kart); the keys follow it 60 times per second:
++//   - the gas stays down by itself once the race runs, except while the brake is held. Before the start it is the player's, whose press at the right light gives the start boost.
++//     A tap on the gas lets it go, another takes it again. In menus and in pause (the kart's updates stop) nothing is pressed for the player, as B means "back" there
++//   - a turbo takes L while R is held: here the drift finger slides up, then down or up again for the next ones. The key lights up and the phone taps once the gauge is ready
++//   - an item flies ahead or behind when its key's finger slides up or down (the stick's direction for the time of the press); a tap throws it as the stick stands
++static const CrashSpot k_ctr[B_N] = {[B_R] = {98, 86, 43}, [B_A] = {52, 172, 33}, [B_Y] = {184, 54, 30}, [B_B] = {196, 126, 27}, [B_X] = {126, 176, 20}, [B_ZR] = {46, 240, 23}, [B_ZL] = {106, 240, 23}};
++static const NSTimeInterval K_CTR_FRESH = 0.15, K_CTR_PULSE = 0.085, K_CTR_AIM = 0.05, K_CTR_HOLD = 0.22;
++static const CGFloat K_CTR_SLIDE = 24;   // u
++static CrashSpot crKey(int b) { return ctr() ? k_ctr[b] : k_cr[b]; }
++static NSString *crashWord(int b) {
++    BOOL fr = crashFrench();
++    if (ctr()) switch (b) {
++        case B_R: return fr ? @"Déraper" : @"Drift"; case B_A: return fr ? @"Objet" : @"Item"; case B_Y: return fr ? @"Frein" : @"Brake"; case B_B: return fr ? @"Gaz" : @"Gas"; case B_X: return fr ? @"Jauge" : @"Gauge";
++        case B_ZL: return fr ? @"Caméra" : @"Camera"; case B_ZR: return fr ? @"Arrière" : @"Rear"; case B_PLUS: return @"Pause"; default: return nil;
++    }
++    switch (b) {
++        case B_A: return fr ? @"Glissade" : @"Slide"; case B_B: return fr ? @"Saut" : @"Jump"; case B_Y: return fr ? @"Tornade" : @"Spin"; case B_X: return @"Infos";
++        case B_ZR: return fr ? @"Courir" : @"Run"; case B_ZL: return @"Bazooka"; case B_R: return fr ? @"Temps" : @"Times"; case B_PLUS: return @"Pause"; default: return nil;
++    }
++}
++static BOOL hiddenAtFirst(int c) { return crash() && c != P_LSTICK; }
++
+ @interface DmGamepad : UIView
+ - (void)arrange:(DmLayout)layout;
+ - (BOOL)menuTakes:(CGPoint)p;
+@@ -276,6 +317,18 @@ @implementation DmGamepad {
+     BOOL _swapFace;                                // A/B and X/Y swapped on the touch diamond
+     BOOL _hidden[P_N];                             // hidden touch controls (all shown by default)
+     int _padScale, _padOpacity;                    // controls size (80/100/120 %) and opacity (25/50/75/100 %)
++    CGPoint _lCentre;                              // Crash: the left stick's centre while held
++    CATextLayer *_tag[B_N], *_longLabel; CAShapeLayer *_long;   // Crash: each key's Switch letter; the slide jump key
++    BOOL _longShown; UITouch *_longTouch; int _longStep;   // 0 idle, 1 slide (A), 2 jump (B)
++    uint64_t _latched;                             // Crash: ZL / ZR kept down after a tap
++    NSMapTable<UITouch *, NSNumber *> *_since;     // Crash: when each touch on ZL / ZR landed (negative: it lets a latched key go)
++    NSTimeInterval _rollEnds, _jumpBack;           // Crash: B held while rolled onto Y until then; B up until then, before its new press
++    NSTimer *_turbo; BOOL _turboUp; int _turboGen, _longGen;
++    NSTimer *_kartTimer; UIImpactFeedbackGenerator *_ready;   // Crash Team Racing, from here
++    uint32_t _kartUpdates, _kartPhase; NSTimeInterval _kartAt;   // the kart's last update; phase as in dm_ctr_kart_t
++    BOOL _gas, _gasWas, _gaugeReady; NSTimeInterval _gasDown;    // the gas stays down; it did before the finger on its key, which landed then
++    CGFloat _driftTop, _driftLow; int _driftDir;                 // the drift finger's highest and lowest points since the last turbo; the way the next slide goes (0: up only)
++    NSTimeInterval _boostEnds, _itemAt, _itemEnds; int _itemDir; UITouch *_itemTouch; NSTimeInterval _itemDown; CGFloat _itemY;
+     UIColor *_cIdle, *_cOn, *_cLine, *_cRingFill, *_cText, *_cTextOn;   // opacity-scaled leaf layer colors (keeps _controls.opacity == 1)
+ }
+ 
+@@ -321,7 +374,7 @@ - (instancetype)initWithFrame:(CGRect)f {
+             _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+             [_touchFeedback prepare];
+         }
+-        _owner = [NSMapTable strongToStrongObjectsMapTable]; _faceOf = [NSMapTable strongToStrongObjectsMapTable];
++        _owner = [NSMapTable strongToStrongObjectsMapTable]; _faceOf = [NSMapTable strongToStrongObjectsMapTable]; _since = [NSMapTable strongToStrongObjectsMapTable];
+         _textEditing = [NSHashTable weakObjectsHashTable];
+         static dispatch_once_t once;
+         dispatch_once(&once, ^{
+@@ -339,6 +392,16 @@ - (instancetype)initWithFrame:(CGRect)f {
+             _key[b] = shape(_controls);
+             if (names[b]) _label[b] = label(_key[b], names[b]);   // the D-pad arms carry no label
+         }
++        if (crash()) {
++            for (int b = 0; b < B_N; b++) { NSString *w = crashWord(b); if (!w || (ctr() && !k_ctr[b].r && b != B_PLUS)) continue;
++                _tag[b] = label(_key[b], names[b]); _label[b].string = w; }
++            if (ctr()) {
++                _ready = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleRigid];
++                __weak DmGamepad *w = self; _kartTimer = [NSTimer timerWithTimeInterval:1 / 60.0 repeats:YES block:^(NSTimer *t) { DmGamepad *g = w; if (g) [g kartTick]; else [t invalidate]; }];
++                [NSRunLoop.mainRunLoop addTimer:_kartTimer forMode:NSRunLoopCommonModes];
++            }
++            _long = shape(_controls); _longLabel = label(_long, crashFrench() ? @"Grand saut" : @"Long jump");
++        }
+         _menu = [DmMenuButton buttonWithType:UIButtonTypeCustom];
+         _menu.backgroundColor = k_idle; _menu.layer.borderColor = k_line.CGColor; _menu.layer.borderWidth = 1.5;
+         _menu.layer.shadowColor = UIColor.blackColor.CGColor; _menu.layer.shadowOpacity = 0.2; _menu.layer.shadowRadius = 3; _menu.layer.shadowOffset = CGSizeMake(0, 1);
+@@ -407,13 +470,16 @@ - (int)padScale { return _padScale; }
+ - (int)padOpacity { return _padOpacity; }
+ - (BOOL)customChanged {
+     if (_swapFace || _padScale != 100 || _padOpacity != 100) return YES;
+-    for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;
++    if (_longShown) return YES;
++    for (int c = 0; c < P_N; c++) if (_hidden[c] != hiddenAtFirst(c)) return YES;
+     return NO;
+ }
+ - (void)loadCustomPrefs {
++    for (int c = 0; c < P_N; c++) _hidden[c] = hiddenAtFirst(c);
+     if (_ignoreSaved) return;
+     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+-    id swap = [d objectForKey:k_swap_face_key];
++    _longShown = crash() && !ctr() && [d boolForKey:k_long_key];
++    id swap = crash() ? nil : [d objectForKey:k_swap_face_key];
+     if ([swap isKindOfClass:NSNumber.class]) _swapFace = [swap boolValue];
+     id sc = [d objectForKey:k_scale_key];
+     int sci = 0;
+@@ -438,7 +504,7 @@ - (void)saveShowPrefs {
+     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+     NSMutableArray *a = [NSMutableArray arrayWithCapacity:P_N];
+     BOOL any = NO;
+-    for (int c = 0; c < P_N; c++) { [a addObject:@(_hidden[c] ? 0 : 1)]; if (_hidden[c]) any = YES; }
++    for (int c = 0; c < P_N; c++) { [a addObject:@(_hidden[c] ? 0 : 1)]; if (_hidden[c] != hiddenAtFirst(c)) any = YES; }
+     if (any) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];
+ }
+ - (void)applyOpacity {   // scale each leaf layer's colors directly so _controls.opacity stays 1 (no full-screen off-screen compositing pass)
+@@ -449,7 +515,13 @@ - (void)applyOpacity {   // scale each leaf layer's colors directly so _controls
+     _cRingFill = [UIColor colorWithWhite:1 alpha:0.06 * op];
+     _cText = [UIColor colorWithWhite:1 alpha:0.6 * op];
+     _cTextOn = [UIColor colorWithWhite:0 alpha:0.7 * op];
++    if (crash()) {   // words over a bright picture: dark keys, light words, orange while pressed
++        _cIdle = [UIColor colorWithRed:0.07 green:0.09 blue:0.13 alpha:0.42 * op]; _cOn = [UIColor colorWithRed:0.95 green:0.45 blue:0.06 alpha:0.78 * op];
++        _cLine = [UIColor colorWithWhite:1 alpha:0.5 * op]; _cRingFill = [UIColor colorWithRed:0.07 green:0.09 blue:0.13 alpha:0.2 * op];
++        _cText = [UIColor colorWithWhite:1 alpha:0.95 * op]; _cTextOn = [UIColor colorWithWhite:1 alpha:op];
++    }
+     float sh = (float)(0.2 * op);
++    _long.strokeColor = _cLine.CGColor; _long.shadowOpacity = sh;
+     [CATransaction begin]; [CATransaction setDisableActions:YES];
+     _ring.fillColor = _cRingFill.CGColor; _ring.strokeColor = _cLine.CGColor; _ring.shadowOpacity = sh;
+     _knob.strokeColor = _cLine.CGColor; _knob.shadowOpacity = sh;
+@@ -498,18 +570,26 @@ - (void)setPadOpacity:(int)pct {
+ }
+ - (void)resetCustomPrefs {
+     [self reset];
+-    _swapFace = NO;
+-    memset(_hidden, 0, sizeof _hidden);
++    _swapFace = NO; _longShown = NO;
++    for (int c = 0; c < P_N; c++) _hidden[c] = hiddenAtFirst(c);
+     _padScale = 100; _padOpacity = 100;
+     if (!_ignoreSaved) {
+         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+-        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key]) [d removeObjectForKey:k];
++        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key, k_long_key]) [d removeObjectForKey:k];
+     }
+     [self applyOpacity]; [self applyLayout]; [self setNeedsLayout];
+ }
++- (BOOL)longShown { return _longShown; }
++- (void)setLongShown:(BOOL)on {
++    if (!crash() || ctr() || _longShown == on) return;
++    [self reset]; _longShown = on;
++    if (!_ignoreSaved) { if (on) [NSUserDefaults.standardUserDefaults setBool:YES forKey:k_long_key]; else [NSUserDefaults.standardUserDefaults removeObjectForKey:k_long_key]; }
++    [self applyLayout]; [self setNeedsLayout];
++}
+ - (void)applyLayout {   // show / hide controls for Tap mode and per-control toggles
+     [CATransaction begin]; [CATransaction setDisableActions:YES];
+-    for (int b = 0; b < B_N; b++) _key[b].hidden = _tap || (b >= B_LEFT ? !self.dpadOn : (isClick(b) && !self.stickClicksOn));
++    for (int b = 0; b < B_N; b++) _key[b].hidden = _tap || (b >= B_LEFT ? !self.dpadOn : (isClick(b) && !self.stickClicksOn) || (crash() && crashHides(b)));
++    _long.hidden = _tap || !_longShown;
+     _ring.hidden = _knob.hidden = _tap || !self.leftStickOn;
+     [CATransaction commit];
+ }
+@@ -559,6 +639,12 @@ - (void)arrange:(DmLayout)layout {
+ - (CGRect)safe { return CGRectIntersection(_layout.controls, UIEdgeInsetsInsetRect(self.bounds, dm_game_safe_insets(self.bounds, self.safeAreaInsets, _layout.topSafeOnly))); }
+ - (CGRect)corner { if (_layout.separated) return self.safe; UIEdgeInsets i = self.safeAreaInsets; i.left *= K_CORNER_IN; i.right *= K_CORNER_IN; return UIEdgeInsetsInsetRect(self.bounds, i); }   // the rectangle the bottom-corner controls use
+ - (CGFloat)u {
++    if (crash()) {   // follows the width too: a Duo's large inner screen gets no larger keys, its outer one none that cover the picture
++        CGSize z = self.safe.size; CGFloat k = _padScale / 100.0;
++        if (self.portraitControls) return MIN(MIN(z.width / 410, z.height / 330), 1.2) * k;
++        CGFloat h = _layout.separated ? z.height / 330 : self.bounds.size.height / 430, w = (_layout.separated ? z.width : self.bounds.size.width) / 860;
++        return MIN(MAX(MIN(h, w), 0.74), UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? 1.15 : 1.05) * k;
++    }
+     CGFloat base = _layout.separated ? MIN(MIN(self.safe.size.height / 430.0, self.safe.size.width / 700.0), 1.3) : MIN(self.bounds.size.height / 430.0, 1.3);
+     return base * (_padScale / 100.0);   // 1 = 430 points tall (iPhone Pro Max landscape) at 100%
+ }
+@@ -569,17 +655,21 @@ - (CGPoint)portraitThumbCenter:(BOOL)right {
+     return CGPointMake(CGRectGetMinX(s) + s.size.width * (right ? 0.72 : 0.28),
+                        CGRectGetMinY(s) + s.size.height * 0.58);
+ }
++- (CGPoint)crashSpot:(CrashSpot)c { CGRect s = self.corner; CGFloat u = self.u; return side(s, 1, c.x * u, CGRectGetMaxY(s) - c.y * u); }
+ - (CGPoint)faceCenter { CGRect s = self.corner; CGFloat u = self.u;
++    if (crash()) return [self crashSpot:crKey(ctr() ? B_R : B_B)];
+     if (self.portraitControls) return [self portraitThumbCenter:YES];
+     CGFloat edge = _layout.separated ? self.faceGap + self.faceHitR : 0;
+     return side(s, 1, MAX(K_FACE_X * u, edge), CGRectGetMaxY(s) - MAX(K_PAD_Y * u, edge)); }
+ - (CGFloat)faceGap { return K_FACE_GAP * self.u; }
+ - (CGFloat)faceR { return K_FACE_R * self.u; }
+ - (CGFloat)faceHitR { return MAX(self.faceR * 1.25, _layout.separated ? 22 : 0); }
+-- (CGPoint)facePos:(int)b { CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
++- (CGPoint)facePos:(int)b { if (crash()) return [self crashSpot:crKey(b)];
++    CGPoint c = self.faceCenter; CGFloat g = self.faceGap;
+     if (_swapFace) b ^= 1;   // B_A(0)<->B_B(1), B_X(2)<->B_Y(3): Switch positions <-> Xbox positions
+     switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); } }
+ - (CGPoint)stickHome {
++    if (crash()) { CGRect s = self.corner; return side(s, 0, (K_STICK_X + 6) * self.u, CGRectGetMaxY(s) - (K_PAD_Y + 6) * self.u); }
+     if (self.portraitControls) {
+         CGPoint p = [self portraitThumbCenter:NO];
+         if (self.dpadOn) p.x -= self.dpadR + 6 * self.u;
+@@ -588,7 +678,8 @@ - (CGPoint)stickHome {
+     CGRect s = self.corner;
+     return side(s, 0, K_STICK_X * self.u, CGRectGetMaxY(s) - K_PAD_Y * self.u);
+ }
+-- (CGPoint)stickCentre:(int)i { return i ? _rCentre : self.stickHome; }
++- (CGPoint)stickCentre:(int)i { return i ? _rCentre : crash() && _stick[0] ? _lCentre : self.stickHome; }
++- (BOOL)inLeftArea:(CGPoint)p { CGRect b = _layout.controls; return p.x <= CGRectGetMinX(b) + b.size.width * 0.42 && p.y >= CGRectGetMinY(b) + b.size.height * 0.2; }
+ - (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R : K_STICK_R) * self.u; }
+ - (BOOL)inRightArea:(CGPoint)p { CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
+ - (CGPoint)dpadCenter {
+@@ -602,15 +693,16 @@ - (CGPoint)dpadCenter {
+     return side(s, 0, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u);
+ }
+ - (CGFloat)dpadR { return (self.leftStickOn ? K_DPAD_R : K_STICK_R) * self.u; }
+-static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
++static BOOL isDrop(int b) { if (crash()) return b == B_ZL || b == B_ZR; return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
+ static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
+-- (CGPoint)dropCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
++- (CGPoint)dropCenter:(int)b { if (crash()) return [self crashSpot:crKey(b)];
++    CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
+     CGFloat edge = _layout.separated ? 22 : 0;
+     return side(s, b == B_ZR || b == B_R, MAX((z ? K_ZL_X : K_L_X) * u, edge), CGRectGetMinY(s) + MAX((z ? K_ZL_Y : K_L_Y) * u, edge)); }
+-- (CGFloat)dropR:(int)b { return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.u; }
++- (CGFloat)dropR:(int)b { if (crash()) return crKey(b).r * self.u; return (b == B_ZL || b == B_ZR ? K_ZL_R : K_L_R) * self.u; }
+ - (CGPoint)clickCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; CGFloat edge = _layout.separated ? 22 : 0;
+     return side(s, b == B_RS, MAX(K_CLICK_X * u, edge), CGRectGetMinY(s) + MAX(K_ZL_Y * u, edge)); }
+-- (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u, w = K_PILL_W * u, h = K_PILL_H * u;
++- (CGRect)pillRect:(int)b { CGRect s = self.safe; CGFloat u = self.u, w = (crash() ? 58 : K_PILL_W) * u, h = K_PILL_H * u;
+     CGPoint c = CGPointMake(CGRectGetMidX(s) + (b == B_PLUS ? K_PILL_DX : -K_PILL_DX) * u, CGRectGetMinY(s) + MAX(K_PILL_Y * u, _layout.separated ? 14 : 0));   // − on the left, + on the right
+     return CGRectMake(c.x - w / 2, c.y - h / 2, w, h); }
+ - (CGPoint)defaultMenuCenter { CGRect s = self.safe; return CGPointMake(CGRectGetMidX(s), CGRectGetMinY(s) + MAX(K_PILL_Y * self.u, _layout.separated ? 14 : 0)); }
+@@ -696,7 +788,7 @@ - (CGFloat)buttonDistance:(int)b point:(CGPoint)p {
+ - (int)btnAt:(CGPoint)p {   // Locked at touch-down; nearest normalized target wins overlapping separated-layout hits.
+     int best = -1; CGFloat distance = 1;
+     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
+-        if (isClick(b) && !self.stickClicksOn) continue;
++        if ((isClick(b) && !self.stickClicksOn) || (crash() && crashHides(b)) || (ctr() && b == B_R)) continue;
+         CGFloat d = [self buttonDistance:b point:p];
+         if (d <= 1 && (best < 0 || d < distance)) {
+             best = b; distance = d;
+@@ -713,6 +805,94 @@ - (BOOL)menuTakes:(CGPoint)p {   // the menu button takes a touch in its hit cir
+     int hit = [self btnAt:p];
+     return hit < 0 || distance / radius < [self buttonDistance:hit point:p];
+ }
++- (uint64_t)crashAt:(CGPoint)p {   // the nearest of the four keys, so nothing between them is dead
++    int best = -1; CGFloat d = 1;
++    for (int b = B_A; b <= B_R; b++) { CGFloat k = b > B_Y && !(ctr() && b == B_R) ? 0 : crKey(b).r; if (!k) continue; CGFloat q = dist(p, [self facePos:b]) / MAX(k * self.u * (b == B_X ? 1.2 : 1.45), 22); if (q <= d) { d = q; best = b; } }
++    return best < 0 ? 0 : 1ull << best;
++}
++- (void)recomputeAfter:(NSTimeInterval)t { __weak DmGamepad *w = self; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w recompute]; }); }
++- (uint64_t)crashMoved:(CGPoint)p from:(uint64_t)was {   // a finger rolling over the keys; X answers only a touch that lands on it
++    if (ctr()) return was;   // each finger keeps its key: sliding is the turbo's and the item's gesture
++    uint64_t m = [self crashAt:p], jump = 1ull << B_B, spin = 1ull << B_Y, info = 1ull << B_X; NSTimeInterval now = CACurrentMediaTime();
++    if ((m & info) && !(was & info)) m = was;
++    if (m == was) return m;
++    if (m == spin && (was & jump)) { if (!(was & spin)) { _rollEnds = now + K_CR_HOLD; [self recomputeAfter:K_CR_HOLD + 0.01]; } m |= jump; }
++    else if (m == jump && (was & spin)) { _rollEnds = 0; if (was & jump) { _jumpBack = now + K_CR_REPRESS; [self recomputeAfter:K_CR_REPRESS + 0.005]; } }
++    return m;
++}
++- (void)longBegan:(UITouch *)t {   // slide, then jump for as long as the finger stays
++    _longTouch = t; _longStep = 1; int gen = ++_longGen; __weak DmGamepad *w = self;
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(K_CR_SLIDE * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w longJump:gen]; });
++}
++- (void)longJump:(int)gen {
++    if (gen != _longGen || _longStep != 1) return;
++    _longStep = 2; [self recompute];
++    if (!_longTouch) { __weak DmGamepad *w = self; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(K_CR_HOLD * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w longDone:gen]; }); }   // tapped: a full jump
++}
++- (void)longDone:(int)gen { if (gen == _longGen && !_longTouch) { _longStep = 0; [self recompute]; } }
++// ---- Crash Team Racing (above) ----
++- (BOOL)racing { return _kartAt && CACurrentMediaTime() - _kartAt < K_CTR_FRESH; }   // false in menus and in pause
++- (void)kartTick {
++    dm_ctr_kart_t k; NSTimeInterval now = CACurrentMediaTime(); BOOL was = _kartAt != 0, ready = NO;
++    if (dm_ctr_kart(&k) && k.updates != _kartUpdates) {
++        if (k.phase == 1) _gas = NO; else if (_kartPhase == 1) _gas = YES;   // the start
++        _kartUpdates = k.updates; _kartPhase = k.phase; _kartAt = now;
++        ready = k.phase == 3 && k.works_from > 0 && k.gauge >= k.works_from && k.gauge < 1;
++    } else if (!_kartAt) return;
++    else if (now - _kartAt < K_CTR_FRESH) return;   // the game runs slower than this timer
++    else _kartAt = 0;
++    if (ready != _gaugeReady) {
++        _gaugeReady = ready; if (ready && _touchFeedback) { [_ready impactOccurred]; [_ready prepare]; }
++        [CATransaction begin]; [CATransaction setDisableActions:YES]; _label[B_R].string = ready ? @"Turbo" : crashWord(B_R); [CATransaction commit]; [self refresh];
++    }
++    if (was != (_kartAt != 0) || (_kartAt && _gas && !((_faceBits >> B_B) & 1)) || _boostEnds || _itemEnds || _itemTouch) [self recompute];
++}
++- (void)kartTouch:(UITouch *)t key:(uint64_t)f at:(CGPoint)p {
++    NSTimeInterval now = CACurrentMediaTime();
++    if (f == 1ull << B_R) { _driftTop = _driftLow = p.y; _driftDir = 0; }
++    else if (f == 1ull << B_B) { _gasDown = now; _gasWas = _gas; if (self.racing && _kartPhase > 1) _gas = YES; }
++    else if (f == 1ull << B_A && self.racing) { _itemTouch = t; _itemDown = now; _itemY = p.y; }   // the throw waits for the finger's way
++}
++- (void)kartMove:(UITouch *)t key:(uint64_t)f at:(CGPoint)p {
++    CGFloat d = K_CTR_SLIDE * self.u;
++    if (f == 1ull << B_R) {
++        _driftTop = MIN(_driftTop, p.y); _driftLow = MAX(_driftLow, p.y);   // y grows downwards
++        BOOL up = _driftDir >= 0 && _driftLow - p.y >= d, down = _driftDir < 0 && p.y - _driftTop >= d;
++        if (up || down) { _boostEnds = CACurrentMediaTime() + K_CTR_PULSE; _driftDir = up ? -1 : 1; _driftTop = _driftLow = p.y; }
++    } else if (t == _itemTouch && fabs(p.y - _itemY) >= d) { _itemTouch = nil; [self throwItem:p.y < _itemY ? 1 : -1]; }
++}
++- (void)kartEnd:(UITouch *)t key:(uint64_t)f ended:(BOOL)ended {
++    if (f == 1ull << B_B) { if (_gasWas && ended && CACurrentMediaTime() - _gasDown < K_CR_TAP) _gas = NO; _gasDown = 0; }
++    if (t == _itemTouch) { if (ended && CACurrentMediaTime() - _itemDown < K_CTR_HOLD) [self throwItem:0]; _itemTouch = nil; }
++}
++- (void)throwItem:(int)dir { NSTimeInterval now = CACurrentMediaTime(); _itemDir = dir; _itemAt = now + (dir ? K_CTR_AIM : 0); _itemEnds = _itemAt + K_CTR_PULSE; }
++- (uint64_t)kartFilter:(uint64_t)face {
++    NSTimeInterval now = CACurrentMediaTime(); uint64_t gas = 1ull << B_B, item = 1ull << B_A;
++    if (self.racing && _kartPhase > 1 && _gas) face |= gas;
++    if (self.racing && _kartPhase > 1 && (face & 1ull << B_Y)) face &= ~gas;
++    if (_boostEnds) { if (now < _boostEnds && (face & 1ull << B_R)) face |= 1ull << B_L; else _boostEnds = 0; }
++    if (_itemTouch && now - _itemDown < K_CTR_HOLD) face &= ~item;
++    if (_itemEnds) { if (now >= _itemEnds) { _itemEnds = 0; _itemDir = 0; } else if (now >= _itemAt) face |= item; else face &= ~item; }
++    return face;
++}
++- (uint64_t)crashFilter:(uint64_t)face {   // what the game gets from the keys held
++    NSTimeInterval now = CACurrentMediaTime(); uint64_t jump = 1ull << B_B, spin = 1ull << B_Y;
++    if ((face & jump) && (face & spin) && _faceOf.count == 1 && now >= _rollEnds) face &= ~jump;
++    if (now < _jumpBack) face &= ~jump;
++    if (face & spin) {
++        if (!_turboGen) { int gen = _turboGen = 1 + (int)(arc4random() & 0xffff); _turboUp = NO; __weak DmGamepad *w = self;
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(K_CR_TURBO_AFTER * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w turboStart:gen]; }); }
++        if (_turboUp) face &= ~spin;
++    } else { _turboGen = 0; _turboUp = NO; [_turbo invalidate]; _turbo = nil; }
++    if (_longStep) face |= 1ull << (_longStep == 1 ? B_A : B_B);
++    return face;
++}
++- (void)turboStart:(int)gen {
++    if (!_turboGen || gen != _turboGen || _turbo) return;
++    __weak DmGamepad *w = self;
++    _turbo = [NSTimer timerWithTimeInterval:K_CR_TURBO repeats:YES block:^(NSTimer *t) { DmGamepad *g = w; if (!g) { [t invalidate]; return; } g->_turboUp = !g->_turboUp; [g recompute]; }];
++    [NSRunLoop.mainRunLoop addTimer:_turbo forMode:NSRunLoopCommonModes];
++}
+ - (uint64_t)faceAt:(CGPoint)p {   // keys under the finger in the diamond (between two keys both count)
+     uint64_t m = 0; CGFloat r = self.faceHitR;
+     for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= r) m |= 1ull << b;
+@@ -735,6 +915,22 @@ - (CGPoint)knobOffset:(int)i {   // knob offset from the stick centre (clamped t
+     return CGPointMake(dx, dy);
+ }
+ 
++static void placeWord(CATextLayer *t, CGPoint c, CGFloat fs, CGFloat width) {   // as large as fs, smaller where it would pass width
++    UIFont *(^font)(CGFloat) = ^(CGFloat z) { UIFont *f = [UIFont systemFontOfSize:z weight:UIFontWeightBold]; UIFontDescriptor *d = [f.fontDescriptor fontDescriptorWithDesign:UIFontDescriptorSystemDesignRounded]; return d ? [UIFont fontWithDescriptor:d size:z] : f; };
++    CGFloat w = [(NSString *)t.string sizeWithAttributes:@{NSFontAttributeName: font(fs)}].width; if (w > width) fs *= width / w;
++    UIFont *f = font(fs); t.font = (__bridge CFTypeRef)f; t.fontSize = fs; t.frame = CGRectMake(c.x - width, c.y - f.lineHeight / 2, 2 * width, f.lineHeight);
++}
++- (void)crashPath:(CAShapeLayer *)l word:(CATextLayer *)w tag:(CATextLayer *)tag centre:(CGPoint)c r:(CGFloat)r {
++    CGPathRef q = CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); l.path = q; l.shadowPath = q; CGPathRelease(q);
++    CGFloat scale = MAX(self.traitCollection.displayScale, 1); w.contentsScale = tag.contentsScale = scale;
++    placeWord(w, CGPointMake(c.x, c.y - (tag ? r * 0.12 : 0)), r * 0.56, r * 1.74); if (tag) placeWord(tag, CGPointMake(c.x, c.y + r * 0.48), MAX(r * 0.34, 8), r);
++}
++- (void)crashLayout {
++    for (int b = 0; b < B_N; b++) if (crKey(b).r) [self crashPath:_key[b] word:_label[b] tag:_tag[b] centre:[self crashSpot:crKey(b)] r:crKey(b).r * self.u];
++    [self crashPath:_long word:_longLabel tag:nil centre:[self crashSpot:k_cr_long] r:k_cr_long.r * self.u];
++    for (int i = ctr() ? 1 : 0; i < 2; i++) { int b = i ? B_PLUS : B_R; CGRect q = [self pillRect:b]; _tag[b].hidden = YES; placeWord(_label[b], CGPointMake(CGRectGetMidX(q), CGRectGetMidY(q)), q.size.height * 0.5, q.size.width * 0.84); }
++}
++
+ // ---- Touch ----
+ - (void)recompute {
+     uint64_t face = 0; for (UITouch *t in _faceOf) face |= [_faceOf objectForKey:t].unsignedLongLongValue;
+@@ -742,6 +938,13 @@ - (void)recompute {
+     for (UITouch *t in _owner) { uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff);
+         if (c == C_BTN) btn |= 1ull << (v >> 8);
+         else if (c == C_DPAD) dpad |= [self dpadAt:[t locationInView:self]]; }
++    BOOL pulsing = NO;
++    if (crash()) {
++        if (ctr()) face = [self kartFilter:face]; else {
++        pulsing = _turbo != nil; face = [self crashFilter:face]; pulsing = pulsing && _turbo;
++        if ((face & 1ull << B_B) || (btn & 1ull << B_PLUS)) _latched &= ~(1ull << B_ZL);
++        btn |= _latched; }
++    }
+     int32_t ax[4] = {0};
+     for (int i = 0; i < 2; i++) {
+         CGPoint o = [self knobOffset:i]; CGFloat R = [self stickR:i], d = hypot(o.x, o.y), dz = R * K_DEAD;
+@@ -749,10 +952,11 @@ - (void)recompute {
+         CGFloat m = fmin((d - dz) / (R * K_FULL - dz), 1) / d;   // outside the dead zone: 0 rising to full at the full-tilt radius
+         ax[i * 2] = (int32_t)lrint(o.x * m * 32767); ax[i * 2 + 1] = (int32_t)lrint(-o.y * m * 32767);   // host: up is positive; rounded so full tilt is exactly 32767
+     }
++    if (ctr() && _itemDir && CACurrentMediaTime() < _itemEnds) { ax[0] /= 2; ax[1] = _itemDir * 32767; }
+     BOOL changed = face != _faceBits || dpad != _dpadBits || btn != _btnBits;
+     uint64_t pressed = (face | dpad | btn) & ~(_faceBits | _dpadBits | _btnBits);
+     unsigned gripping = (_stick[0] ? 1u : 0) | (_stick[1] ? 2u : 0);
+-    if (pressed || (gripping & ~_hapticSticks)) {
++    if ((pressed && !(pulsing && pressed == 1ull << B_Y) && !(ctr() && pressed == 1ull << B_B && !_gasDown)) || (gripping & ~_hapticSticks)) {
+         [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];
+     }
+     _hapticSticks = gripping;
+@@ -784,10 +988,12 @@ - (BOOL)gameBegin:(UITouch *)t {
+ // While an offline HTML page is shown over the picture (web_apple.m front_web_touch), a touch no control would take goes to the page instead of the game's touch screen:
+ // the gamepad lets it through. The same tests as touchesBegan
+ int front_web_touch(void);
++- (BOOL)onLong:(CGPoint)p { return _longShown && dist(p, [self crashSpot:k_cr_long]) <= MAX(k_cr_long.r * self.u * 1.25, 22); }
+ - (BOOL)controlAt:(CGPoint)p {
+     if (_padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return NO;
+     if (_tap) return NO;
+     if ([self btnAt:p] >= 0) return YES;
++    if (crash()) return [self crashAt:p] || [self onLong:p] || (self.dpadOn && dist(p, self.dpadCenter) < self.dpadR * K_DPAD_GRAB) || (self.leftStickOn && !_stick[0] && [self inLeftArea:p]) || (self.rightStickOn && !_stick[1] && [self inRightArea:p]);
+     if (dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)) <= 1) return YES;
+     if (self.dpadOn && dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
+     if (self.leftStickOn && !_stick[0] && dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
+@@ -822,8 +1028,19 @@ - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+         CGPoint p = [t locationInView:self];
+         if (_layout.separated && !CGRectContainsPoint(_layout.controls, p)) { game |= [self gameBegin:t]; continue; }
+         int hit = _tap ? -1 : [self btnAt:p];   // the menu button took its own touches (menuTakes)
++        if (hit >= 0 && crash() && !ctr() && isDrop(hit)) { uint64_t m = 1ull << hit; [_since setObject:@((_latched & m) ? -1 : t.timestamp) forKey:t]; _latched &= ~m; }
+         if (hit >= 0) { [_owner setObject:@(C_BTN | (uint64_t)hit << 8) forKey:t]; continue; }
+         if (_tap) { game |= [self gameBegin:t]; continue; }
++        if (crash()) {
++            uint64_t f = [self crashAt:p]; BOOL lng = [self onLong:p];
++            if (lng && !_longTouch) { [_owner setObject:@(C_LONG) forKey:t]; [self longBegan:t]; }
++            else if (f) { [_owner setObject:@(C_FACE) forKey:t]; [_faceOf setObject:@(f) forKey:t]; if (ctr()) [self kartTouch:t key:f at:p]; }
++            else if (self.dpadOn && dist(p, self.dpadCenter) < self.dpadR * K_DPAD_GRAB) [_owner setObject:@(C_DPAD) forKey:t];
++            else if (self.leftStickOn && !_stick[0] && [self inLeftArea:p]) { [_owner setObject:@(C_STICK) forKey:t]; _stick[0] = t; _stickNow[0] = _lCentre = p; }
++            else if (self.rightStickOn && !_stick[1] && [self inRightArea:p]) { [_owner setObject:@(C_STICK | 1ull << 8) forKey:t]; _stick[1] = t; _stickNow[1] = _rCentre = p; }
++            else game |= [self gameBegin:t];
++            continue;
++        }
+         // diamond, D-pad, left stick: take the one with the smallest distance / grab radius, if it is <= 1
+         CGFloat best = 1; int kind = C_NONE, idx = 0;
+         CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; }
+@@ -842,8 +1059,11 @@ - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+     BOOL game = NO;
+     for (UITouch *t in ts) {
+         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
+-        if (c == C_FACE) [_faceOf setObject:@([self faceAt:p]) forKey:t];
++        if (c == C_FACE && ctr()) [self kartMove:t key:[_faceOf objectForKey:t].unsignedLongLongValue at:p];
++        if (c == C_FACE) [_faceOf setObject:@(crash() ? [self crashMoved:p from:[_faceOf objectForKey:t].unsignedLongLongValue] : [self faceAt:p]) forKey:t];
+         else if (c == C_STICK) { _stickNow[v >> 8] = p;
++            if (crash() && (v >> 8) == 0) { CGFloat d = dist(p, _lCentre), R = [self stickR:0] * 0.9;   // the centre follows a finger past the ring, so turning back responds at once
++                if (d > R) _lCentre = CGPointMake(p.x - (p.x - _lCentre.x) * R / d, p.y - (p.y - _lCentre.y) * R / d); }
+             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
+                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
+         else if (c == C_GAME) game = YES;
+@@ -858,6 +1078,10 @@ - (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {
+     for (UITouch *t in ts) {
+         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue;
+         if ((v & 0xff) == C_GAME && (v >> 8) < 16) { _game[v >> 8] = nil; game = YES; }
++        NSNumber *since = [_since objectForKey:t];
++        if (since) { double a = since.doubleValue; if (ended && a >= 0 && t.timestamp - a < K_CR_TAP) _latched |= 1ull << (v >> 8); [_since removeObjectForKey:t]; }   // a tap leaves the key down, a longer press does not
++        if (ctr() && (v & 0xff) == C_FACE) [self kartEnd:t key:[_faceOf objectForKey:t].unsignedLongLongValue ended:ended];
++        if (t == _longTouch) { _longTouch = nil; if (!ended) { _longStep = 0; _longGen++; } else if (_longStep == 2) _longStep = 0; }   // a tap ends in longJump:
+         [_owner removeObjectForKey:t]; [_faceOf removeObjectForKey:t]; for (int i = 0; i < 2; i++) if (t == _stick[i]) _stick[i] = nil;
+     }
+     if (game) [self pushGame];
+@@ -865,7 +1089,7 @@ - (void)endTouches:(NSSet<UITouch *> *)ts tapped:(BOOL)ended {
+ }
+ - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
+ - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
+-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
++- (void)reset { _latched = 0; _itemTouch = nil; _boostEnds = _itemEnds = _gasDown = 0; _itemDir = 0; [_since removeAllObjects]; _longTouch = nil; _longStep = 0; _longGen++; _rollEnds = _jumpBack = 0; [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
+ 
+ // ---- Shapes ----
+ static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
+@@ -907,8 +1131,9 @@ - (void)layoutSubviews {
+         _label[b].contentsScale = scale; [_label[b] setNeedsDisplay];
+     }
+     _controls.frame = self.layer.bounds;
+-    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u); }
++    for (int b = B_A; b <= B_Y; b++) { CGPoint c = [self facePos:b]; if (crash()) break; setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u); }
+     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
++        if (crash() && (isDrop(b) || crashHides(b) || (ctr() && b == B_R))) continue;
+         if (isDrop(b)) {
+             BOOL right = b == B_ZR || b == B_R; CGPoint c = [self dropCenter:b];
+             setPath(_key[b], dropPath(c, [self dropR:b], right ? -M_PI_4 : -3 * M_PI_4, 4 * u)); placeLabel(_label[b], c, 16 * u);   // tip toward the near top corner
+@@ -919,6 +1144,7 @@ - (void)layoutSubviews {
+             setPath(_key[b], CGPathCreateWithRoundedRect(rc, rc.size.height / 2, rc.size.height / 2, NULL)); placeLabel(_label[b], CGPointMake(CGRectGetMidX(rc), CGRectGetMidY(rc)), 18 * u);
+         }
+     }
++    if (crash()) [self crashLayout];
+     static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
+     CGFloat dScale = self.dpadR / K_DPAD_R;   // matches u beside the left stick; scales arms proportionally when expanded to K_STICK_R
+     for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(self.dpadCenter, self.dpadR, K_ARM_W * dScale, K_ARM_IN * dScale, arms[i].angle, 6 * dScale));
+@@ -945,8 +1171,12 @@ - (void)refresh {   // pressed state → fill, sticks → knob position
+     uint64_t all = _faceBits | _dpadBits | _btnBits;
+     [CATransaction begin]; [CATransaction setDisableActions:YES];
+     for (int b = 0; b < B_N; b++) { BOOL on = (all >> b) & 1;
+-        _key[b].fillColor = (on ? _cOn : _cIdle).CGColor; _label[b].foregroundColor = (on ? _cTextOn : _cText).CGColor; }
+-    CGPoint h = self.stickHome, o = [self knobOffset:0];
++        _key[b].fillColor = (on ? _cOn : _cIdle).CGColor; _label[b].foregroundColor = (on ? _cTextOn : _cText).CGColor; _tag[b].foregroundColor = [(on ? _cTextOn : _cText) colorWithAlphaComponent:0.6 * _padOpacity / 100.0].CGColor; }
++    if (_gaugeReady) _key[B_R].fillColor = [UIColor colorWithRed:0.1 green:0.7 blue:0.3 alpha:0.85 * _padOpacity / 100.0].CGColor;
++    if (ctr() && _gas && !_gasDown && !((all >> B_Y) & 1)) _key[B_B].fillColor = [UIColor colorWithRed:0.95 green:0.45 blue:0.06 alpha:0.4 * _padOpacity / 100.0].CGColor;   // held for the player: a paler orange than a finger's
++    _long.fillColor = (_longStep ? _cOn : _cIdle).CGColor; _longLabel.foregroundColor = _cText.CGColor;
++    CGPoint home = self.stickHome, h = [self stickCentre:0], o = [self knobOffset:0];
++    _ring.position = CGPointMake(h.x - home.x, h.y - home.y);
+     _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? _cOn : _cIdle).CGColor;
+     [CATransaction commit];
+ }
+@@ -1429,6 +1659,10 @@ static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+ bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
+ void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }
+ bool dm_pad_custom_offered(void) { return g_view && [g_view customOffered]; }
++bool dm_pad_crash(void) { return crash(); }
++bool dm_pad_has_long_jump(void) { return crash() && !ctr(); }
++bool dm_pad_long_jump(void) { return g_view.longShown; }
++void dm_pad_long_jump_set(bool on) { [g_view setLongShown:on]; }
+ bool dm_pad_swap_face(void) { return g_view && [g_view swapFace]; }
+ void dm_pad_swap_face_set(bool on) { [g_view setSwapFace:on]; }
+ bool dm_pad_control_shown(int control) { return g_view && [g_view controlShown:control]; }
+diff --git a/dm/ios/Sources/GameMenu.swift b/dm/ios/Sources/GameMenu.swift
+index 02f4d93..8dbded9 100644
+--- a/dm/ios/Sources/GameMenu.swift
++++ b/dm/ios/Sources/GameMenu.swift
+@@ -24,9 +24,9 @@ enum GameMenuText: Int, CaseIterable {
+ 
+     static func line(_ label: GameMenuText, in payload: String?) -> String {
+         let lines = (payload ?? "").replacingOccurrences(of: "\\n", with: "\n").components(separatedBy: "\n")
+-        guard label.rawValue < lines.count else { return label.english }
++        guard label.rawValue < lines.count else { return DmText.tr(label.english) }
+         let text = lines[label.rawValue].trimmingCharacters(in: .whitespacesAndNewlines)
+-        return text.isEmpty ? label.english : text
++        return text.isEmpty || text == label.english ? DmText.tr(label.english) : text
+     }
+ 
+     var text: String { Self.line(self, in: getenv("DM_GAME_MENU_TEXT").flatMap { String(validatingCString: $0) }) }
+@@ -84,25 +84,32 @@ private func touchControlsMenu() -> UIMenu {
+     let scales = [80, 100, 120].map { pct in
+         UIAction(title: "\(pct)%", state: curScale == pct ? .on : .off) { _ in dm_pad_scale_set(Int32(pct)) }
+     }
+-    let size = UIMenu(title: "Size", options: .singleSelection, children: scales)
++    let size = UIMenu(title: DmText.tr("Size"), options: .singleSelection, children: scales)
+     let curOpacity = dm_pad_opacity()
+     let opacities = [25, 50, 75, 100].map { pct in
+         UIAction(title: "\(pct)%", state: curOpacity == pct ? .on : .off) { _ in dm_pad_opacity_set(Int32(pct)) }
+     }
+-    let opacity = UIMenu(title: "Opacity", options: .singleSelection, children: opacities)
++    let opacity = UIMenu(title: DmText.tr("Opacity"), options: .singleSelection, children: opacities)
+     let swapOn = dm_pad_swap_face()
+-    let swap = UIAction(title: "Swap A/B and X/Y", state: swapOn ? .on : .off) { _ in dm_pad_swap_face_set(!swapOn) }
++    let swap = UIAction(title: DmText.tr("Swap A/B and X/Y"), state: swapOn ? .on : .off) { _ in dm_pad_swap_face_set(!swapOn) }
+     let toggles = [(Int32(0), "Left stick"), (Int32(1), "D-pad"), (Int32(2), "Right stick"), (Int32(3), "L3 / R3")].map { id, title in
+         let on = dm_pad_control_shown(id)
+-        return UIAction(title: title, state: on ? .on : .off) { _ in dm_pad_control_set(id, !on) }
++        return UIAction(title: DmText.tr(title), state: on ? .on : .off) { _ in dm_pad_control_set(id, !on) }
++    }
++    var keys: [UIMenuElement] = dm_pad_crash() ? [] : [swap]
++    if dm_pad_has_long_jump() {
++        let on = dm_pad_long_jump(), fr = (ProcessInfo.processInfo.environment["DM_LANG"] ?? "").hasPrefix("fr")
++        let long = UIAction(title: fr ? "Touche Grand saut" : "Long jump key", state: on ? .on : .off) { _ in dm_pad_long_jump_set(!on) }
++        long.subtitle = fr ? "Glissade puis saut, d'une seule touche" : "Slide, then jump, with one key"
++        keys.append(long)
+     }
+     var groups: [UIMenuElement] = [
+         UIMenu(options: .displayInline, children: [size, opacity]),
+-        UIMenu(options: .displayInline, children: [swap] + toggles)
++        UIMenu(options: .displayInline, children: keys + toggles)
+     ]
+     if dm_pad_custom_changed() {
+         groups.append(UIMenu(options: .displayInline, children: [
+-            UIAction(title: "Reset", attributes: .destructive) { _ in dm_pad_custom_reset() }
++            UIAction(title: DmText.tr("Reset"), attributes: .destructive) { _ in dm_pad_custom_reset() }
+         ]))
+     }
+     return UIMenu(title: GameMenuText.touchControls.text, children: groups)
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+index 05ac88f..91e3bde 100644
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -190,6 +190,11 @@ - (void)startGame {
+     front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
+     const char *dev = front_ios_device_check();
+     if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
++    if ((!strcmp(DM_GAME_ID, "0100D1B006744000") || !strcmp(DM_GAME_ID, "0100F9F00C696000")) && !getenv("DM_PICTURE_RATIO")) {   // N. Sane Trilogy and CTR render in the window's shape when it is taller than 16:9 (iPhone Duo, iPad); resolved before the host writes the state page
++        CGSize sz = self.view.window ? self.view.window.bounds.size : UIScreen.mainScreen.bounds.size; double r = MAX(sz.width, sz.height) / MAX(MIN(sz.width, sz.height), 1);
++        char v[16]; snprintf(v, sizeof v, "%.4f", r >= 1.2 && r < 1.3 ? 4.0 / 3 : r); setenv("DM_PICTURE_RATIO", v, 1);
++        LOG("front end: window %.0fx%.0f points, picture ratio %s", sz.width, sz.height, v);
++    }
+     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
+     const char *custom = getenv("DM_VIEWPORT_CUSTOM");
+     self.customPicture = custom && atoi(custom) != 0;

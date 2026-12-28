@@ -1,0 +1,75 @@
+Reader for IGA archives of version 12 (N. Sane Trilogy), next to version 13 (CTR). Offered to nxnative separately.
+Lecteur des archives IGA de version 12 (N. Sane Trilogy), en plus de la 13 (CTR). Proposé séparément à nxnative.
+
+diff --git a/dm/gfx/nvn/dmsh_chain.h b/dm/gfx/nvn/dmsh_chain.h
+index 99692e3..9a3c3d3 100644
+--- a/dm/gfx/nvn/dmsh_chain.h
++++ b/dm/gfx/nvn/dmsh_chain.h
+@@ -1,3 +1,3 @@
+ // Generated file (dm/gfx/tools/dmsh_chain.py --header): the B shader library translation chain version this source tree expects (default options), one for every game;
+ // the host loads only <library dir>/b-<V>/. Run dmsh_chain.py --header after changing the chain's tools and commit this file with the change
+-#define DMSH_CHAIN "67e9d44ed5a0"
++#define DMSH_CHAIN "136764c19fd9"
+diff --git a/dm/gfx/tools/iga.py b/dm/gfx/tools/iga.py
+index de83719..ddbfffb 100644
+--- a/dm/gfx/tools/iga.py
++++ b/dm/gfx/tools/iga.py
+@@ -1,4 +1,4 @@
+-"""Shader members of an Alchemy IGA v13 archive.
++"""Shader members of an Alchemy IGA v12 or v13 archive (same layout, only the version differs).
+ 
+ The name table pairs physical and virtual names. Use the virtual names to
+ select shader IGZs so even a multi-gigabyte update archive is read by index.
+@@ -8,7 +8,7 @@ import lzma
+ import struct
+ 
+ 
+-MAGIC = b'IGA\x1a\x0d\0\0\0'
++MAGICS = (b'IGA\x1a\x0c\0\0\0', b'IGA\x1a\x0d\0\0\0')   # v12: Crash Bandicoot N. Sane Trilogy; v13: Crash Team Racing Nitro-Fueled
+ HEADER = struct.Struct('<8s8IQ2I')
+ ENTRY = struct.Struct('<4I')
+ BLOCK = 0x8000
+@@ -30,8 +30,8 @@ def shader_members(file, label):
+     magic, toc_size, count, sector, _, _, large, medium, small, names_at, names_size, _ = HEADER.unpack(read_at(0, HEADER.size, size))
+     table_at = count * (4 + ENTRY.size)
+     table_end = table_at + 4 * large + 2 * medium + small
+-    if magic != MAGIC or not sector or sector & (sector - 1) or not table_end <= toc_size <= names_at - HEADER.size or names_size < 4 * count:
+-        raise ValueError(f'{label}: invalid IGA v13 table layout')
++    if magic not in MAGICS or not sector or sector & (sector - 1) or not table_end <= toc_size <= names_at - HEADER.size or names_size < 4 * count:
++        raise ValueError(f'{label}: invalid IGA table layout')
+     toc = read_at(HEADER.size, toc_size, names_at)
+     names = read_at(names_at, names_size, size)
+ 
+diff --git a/dm/gfx/tools/shader_split.py b/dm/gfx/tools/shader_split.py
+index 9217a35..2ff04b6 100644
+--- a/dm/gfx/tools/shader_split.py
++++ b/dm/gfx/tools/shader_split.py
+@@ -7826,7 +7826,7 @@ def scan_file_in(args):
+             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                 found = ycd_shaders(data, '/' + rel)
+             return rel, uniq_keys(found), set(), {}
+-        if head[:8] == iga.MAGIC:
++        if head[:8] in iga.MAGICS:
+             found = []
+             for name, data in iga.shader_members(f, '/' + rel):
+                 found.extend(glslc_shaders(data, f'/{rel}/{name}'))
+diff --git a/dm/tools/tests/test_split_iga.py b/dm/tools/tests/test_split_iga.py
+index 23e3ff6..9da454b 100644
+--- a/dm/tools/tests/test_split_iga.py
++++ b/dm/tools/tests/test_split_iga.py
+@@ -32,6 +32,15 @@ class IgaShaders(unittest.TestCase):
+         data, shader = archive(b'Shaders\\Example.IGZ')
+         self.assertEqual(list(iga.shader_members(io.BytesIO(data), '/bundle.pak')), [('Shaders/Example.IGZ', shader)])
+ 
++    def test_both_versions_share_one_layout(self):
++        data, shader = archive(b'shaders/example.igz')
++        for magic in iga.MAGICS:
++            with self.subTest(magic=magic):
++                members = list(iga.shader_members(io.BytesIO(magic + data[8:]), '/bundle.pak'))
++                self.assertEqual(members, [('shaders/example.igz', shader)])
++        with self.assertRaisesRegex(ValueError, 'invalid IGA table layout'):
++            list(iga.shader_members(io.BytesIO(b'IGA\x1a\x0b\0\0\0' + data[8:]), '/bundle.pak'))
++
+     def test_other_members_are_not_decoded(self):
+         data, _ = archive(b'models/example.igz')
+         data = bytearray(data)
